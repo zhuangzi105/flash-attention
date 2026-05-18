@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.9 FATAL_ERROR)
 project(flash-attention LANGUAGES CXX CUDA)
 
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CUDA_STANDARD 17)
+set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+
 find_package(Git QUIET REQUIRED)
 
 execute_process(COMMAND ${GIT_EXECUTABLE} submodule update --init --recursive
@@ -84,8 +89,17 @@ target_link_libraries(flashattn flashattn_with_bias_mask)
 add_dependencies(flashattn flashattn_with_bias_mask)
 
 # ---- SM90 TMA+WGMMA kernels for flash_attn_with_bias_and_mask (H100/B100) ----
-# Uses PaddleBox's CUTLASS v4.3.1 (extern_cutlass) which has full SM90 TMA/WGMMA support
-set(CUTLASS_V4_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../../../cutlass/src/extern_cutlass)
+# CUTLASS v4.3.1 -- cloned by build.sh into csrc/cutlass_v4/
+# Can be overridden via -DCUTLASS_V4_DIR=<path> for PaddleBox integration
+if(NOT DEFINED CUTLASS_V4_DIR)
+    set(CUTLASS_V4_DIR ${CMAKE_CURRENT_SOURCE_DIR}/cutlass_v4)
+endif()
+if(NOT EXISTS ${CUTLASS_V4_DIR}/include/cutlass/cutlass.h)
+    message(FATAL_ERROR
+        "CUTLASS v4 not found at ${CUTLASS_V4_DIR}. "
+        "Run: bash build.sh   (auto-clones cutlass v4.3.1) "
+        "Or set -DCUTLASS_V4_DIR=<path> to use PaddleBox's extern_cutlass")
+endif()
 # FA3 Hopper headers (local copy with bias/mask/dbias modifications for SM90 kernels)
 set(FA3_HOPPER_DIR ${CMAKE_CURRENT_SOURCE_DIR}/flash_attn_with_bias_and_mask/src/sm90/hopper)
 
