@@ -453,7 +453,8 @@ bool flash_attn_fwd_with_bias_and_mask_(
     if (out == nullptr) {
         uint64_t ws = loop ? uint64_t(total_q) * num_heads * head_size * sizeof(float) : 0;
         // SM90 path needs workspace for temporary LSE buffer (FA3 varlen LSE layout)
-        if (dprops->major >= 9 && head_size == 128) {
+        // Note: SM100+ uses SM80 kernel, so only SM90 (major == 9) needs this extra workspace
+        if (dprops->major == 9 && head_size == 128) {
             uint64_t lse_tmp_size = uint64_t(num_heads) * uint64_t(total_q) * sizeof(float);
             ws = std::max(ws, lse_tmp_size);
         }
@@ -619,7 +620,8 @@ bool flash_attn_bwd_with_bias_and_mask_(
             *workspace_size = uint64_t(total_q) * num_heads * head_size * sizeof(float);
         }
         // SM90 backward needs workspace for dQaccum (fp32) + LSE_log2 + dPsum + raw_LSE_temp
-        if (dprops->major >= 9 && head_size == 128) {
+        // Note: SM100+ uses SM80 kernel, so only SM90 (major == 9) needs this extra workspace
+        if (dprops->major == 9 && head_size == 128) {
             // Padded sizes matching SeqlenInfo formula:
             // offset_q_padded = (cu_seqlens_q[bidb] + bidb * kBlockM) / kBlockM * kBlockM
             // The padded size depends on kBlockM: causal=64, non-causal=80.

@@ -22,8 +22,10 @@ bool run_fmha_fwd_with_mask_bias_hdim64(Launch_params<FMHA_fprop_params> &launch
                     using Kernel_traits = FMHA_kernel_traits<256, 64, 16, 1, 4, 0x08u, elem_type>;
                     status = run_fmha_fp16_sm80_loop_<Kernel_traits>(launch_params, configure);
                 }
-            } else if (dprops->major >= 9) {
-                // H100 (sm_90) / B100 (sm_100): same tile as SM86/89, shmem 232KB is sufficient
+            } else if (dprops->major == 9) {
+                // H100 (sm_90): same tile as SM86/89, shmem 232KB is sufficient.
+                // Note: SM100+ (major >= 10) falls through to else path with SM86/89
+                // style tile since Cq=256 has not been validated on SM100.
                 using Kernel_traits = FMHA_kernel_traits<256, 64, 16, 1, 4, 0x08u, elem_type>;
                 status = run_fmha_fp16_sm80_loop_<Kernel_traits>(launch_params, configure);
             }

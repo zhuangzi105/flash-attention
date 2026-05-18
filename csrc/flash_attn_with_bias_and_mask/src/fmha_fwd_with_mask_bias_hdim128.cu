@@ -11,9 +11,11 @@ bool run_fmha_fwd_with_mask_bias_hdim128(Launch_params<FMHA_fprop_params> &launc
             using Kernel_traits = FMHA_kernel_traits<128, 128, 16, 1, 4, 0x08u, elem_type>;
             status = run_fmha_fp16_sm80_loop_<Kernel_traits>(launch_params, configure);
         } else {
-            if (dprops->major >= 9 && !launch_params.is_dropout) {
-                // H100 (sm_90) / B100 (sm_100): same strategy as A100 -- keep K in registers.
+            if (dprops->major == 9 && !launch_params.is_dropout) {
+                // H100 (sm_90): same strategy as A100 -- keep K in smem.
                 // H100 has more registers per SM, so spilling risk is even lower than A100.
+                // Note: SM100+ (major >= 10) uses the A100 path (major == 8 check below)
+                // since the Cq=256 tile has not been validated on SM100.
                 using Kernel_traits = FMHA_kernel_traits<256, 128, 16, 1, 4, 0x18u, elem_type>;
                 status = run_fmha_fp16_sm80_loop_<Kernel_traits>(launch_params, configure);
             } else if (dprops->major == 8 && dprops->minor == 0 && !launch_params.is_dropout) {
