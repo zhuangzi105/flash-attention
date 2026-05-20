@@ -404,10 +404,12 @@ bool run_bwd_with_bias_mask(FMHA_dgrad_params &params,
         if (status) return true;
         // SM90 kernel returned false, fall through to SM80
     }
-    // SM80 FA2 dispatch: use FA2 run_mha_bwd for compact bias/mask backward
+    // SM80 FA2 dispatch: use FA2 run_mha_bwd for compact bias/mask backward.
+    // FA2 backward has hdim256 kernels, but compact forward still uses FMHA v1,
+    // whose bias/mask path currently supports only hdim32/64/128.
     if (params.arch != 9
         && params.bias_layout == 2
-        && params.d == 128
+        && (params.d == 32 || params.d == 64 || params.d == 128)
         && workspace_ptr != nullptr) {
         return fa2_bwd_with_compact_bias(
             params.q_ptr, params.k_ptr, params.v_ptr, params.o_ptr, params.softmax_lse_ptr,
@@ -702,11 +704,11 @@ bool flash_attn_bwd_with_bias_and_mask_(
             uint64_t sem_size = 4096 * sizeof(int);  // generous semaphore space
             *workspace_size = std::max(*workspace_size, dqaccum_size + stats_size + sem_size);
         }
-        // FA2 seqk_parallel backward (arch != 9, compact bias, hdim128) always needs
+        // FA2 seqk_parallel backward (arch != 9, compact bias, hdim32/64/128) always needs
         // dq_accum workspace, even when loop=false.  The workspace is indexed as
         // [b][h][seqlen_q_rounded][d_rounded] which can be larger than the FMHA
         // allocation of [total_q][h][d].
-        if (dprops->major != 9 && head_size == 128 && bias_seq_offsets != nullptr) {
+        if (dprops->major != 9 && (head_size == 32 || head_size == 64 || head_size == 128) && bias_seq_offsets != nullptr) {
             int seqlen_q_rounded = ((max_seqlen_q + 128 - 1) / 128) * 128;
             uint64_t fa2_dqaccum = uint64_t(batch_size) * num_heads * seqlen_q_rounded * head_size * sizeof(float);
             *workspace_size = std::max(*workspace_size, fa2_dqaccum);
