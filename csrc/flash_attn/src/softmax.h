@@ -256,6 +256,66 @@ inline __device__ void apply_attn_mask(
     }
 }
 
+template<typename Engine0, typename Layout0, typename T>
+inline __device__ void apply_compact_bias(
+    Tensor<Engine0, Layout0> &scores, const T *bias, const uint32_t row_idx_offset_,
+    const uint32_t col_idx_offset_, const uint32_t seqlen_q, const uint32_t seqlen_k,
+    const uint32_t row_stride, const uint32_t warp_row_stride, const float unscale_softmax) {
+    static_assert(Layout0::rank == 2, "Only support 2D Tensor");
+    const uint32_t lane_id = threadIdx.x % 32;
+    const uint32_t row_idx_offset = row_idx_offset_;
+    const uint32_t col_idx_offset = col_idx_offset_ + (lane_id % 4) * 2;
+    #pragma unroll
+    for (int mi = 0; mi < size<0, 1>(scores); ++mi) {
+        const uint32_t row_idx_base = row_idx_offset + mi * warp_row_stride;
+        #pragma unroll
+        for (int i = 0; i < size<0, 0>(scores); ++i) {
+            const uint32_t row_idx = row_idx_base + i * 8;
+            #pragma unroll
+            for (int nj = 0; nj < size<1, 1>(scores); ++nj) {
+                const uint32_t col_idx_base = col_idx_offset + nj * 8;
+                #pragma unroll
+                for (int j = 0; j < size<1, 0>(scores); ++j) {
+                    const uint32_t col_idx = col_idx_base + j;
+                    if (row_idx < seqlen_q && col_idx < seqlen_k) {
+                        scores(make_coord(i, mi), make_coord(j, nj)) += float(bias[row_idx * row_stride + col_idx]) * unscale_softmax;
+                    }
+                }
+            }
+        }
+    }
+}
+
+template<typename Engine0, typename Layout0>
+inline __device__ void store_compact_ds(
+    Tensor<Engine0, Layout0> const &dS, float *ds, const uint32_t row_idx_offset_,
+    const uint32_t col_idx_offset_, const uint32_t seqlen_q, const uint32_t seqlen_k,
+    const uint32_t row_stride, const uint32_t warp_row_stride) {
+    static_assert(Layout0::rank == 2, "Only support 2D Tensor");
+    const uint32_t lane_id = threadIdx.x % 32;
+    const uint32_t row_idx_offset = row_idx_offset_;
+    const uint32_t col_idx_offset = col_idx_offset_ + (lane_id % 4) * 2;
+    #pragma unroll
+    for (int mi = 0; mi < size<0, 1>(dS); ++mi) {
+        const uint32_t row_idx_base = row_idx_offset + mi * warp_row_stride;
+        #pragma unroll
+        for (int i = 0; i < size<0, 0>(dS); ++i) {
+            const uint32_t row_idx = row_idx_base + i * 8;
+            #pragma unroll
+            for (int nj = 0; nj < size<1, 1>(dS); ++nj) {
+                const uint32_t col_idx_base = col_idx_offset + nj * 8;
+                #pragma unroll
+                for (int j = 0; j < size<1, 0>(dS); ++j) {
+                    const uint32_t col_idx = col_idx_base + j;
+                    if (row_idx < seqlen_q && col_idx < seqlen_k) {
+                        ds[row_idx * row_stride + col_idx] = dS(make_coord(i, mi), make_coord(j, nj));
+                    }
+                }
+            }
+        }
+    }
+}
+
 template <bool encode_dropout_in_sign_bit=false, typename Engine, typename Layout>
 inline __device__ void apply_dropout(Tensor<Engine, Layout> &tensor, uint8_t p_dropout_in_uint8_t,
                                      unsigned long long seed, unsigned long long offset,

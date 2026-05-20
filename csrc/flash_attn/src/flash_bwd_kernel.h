@@ -475,9 +475,10 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
     const index_t row_offset_dpsum = (bidb * params.h + bidh) * params.seqlen_q_rounded
         + (m_block_max - 1) * kBlockM;
 
-    const index_t row_offset_mask = ((bidb * params.mask_head_mod_size
+    const index_t row_offset_mask = params.attn_mask_ptr == nullptr ? 0 :
+        ((bidb * params.mask_head_mod_size
         + (bidh % params.mask_head_mod_size)) * params.mask_seq_q_mod_size
-        + ((m_block_max - 1) * kBlockM % params.mask_seq_q_mod_size)) * params.seqlen_k
+        + ((m_block_max - 1) * kBlockM % params.mask_seq_q_mod_size)) * params.mask_row_stride
         + n_block * kBlockN;
 
     Tensor gQ = make_tensor(make_gmem_ptr(reinterpret_cast<Element *>(params.q_ptr) + row_offset_q),
@@ -507,7 +508,7 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
                                 Shape<Int<kBlockM>>{}, Stride<_1>{});
     Tensor gMask = make_tensor(make_gmem_ptr(reinterpret_cast<Element *>(params.attn_mask_ptr) + row_offset_mask),
                                Shape<Int<kBlockM>, Int<kBlockN>>{},
-                               make_stride(params.seqlen_k, _1{}));
+                               make_stride(params.mask_row_stride, _1{}));
 
     Tensor sQ = make_tensor(make_smem_ptr(reinterpret_cast<Element *>(smem_)),
                             typename Kernel_traits::SmemLayoutQdO{});
@@ -832,12 +833,26 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
         // However, it's possible that the values in acc_s are so large that they overflow
         // when we multiply with dP and convert to fp16, resulting in Inf in dS and NaNs in dQ.
         // So we need to mask out the elements beyond actual_seqlen_k.
+        if (params.attn_bias_ptr != nullptr) {
+            const uint32_t T_i = binfo.actual_seqlen_q;
+            const index_t bias_offset = params.bias_seq_offsets[bidb] + bidh * T_i * T_i;
+            flash::apply_compact_bias(
+                scores,
+                reinterpret_cast<Element *>(params.attn_bias_ptr) + bias_offset,
+                m_block * kBlockM + get<0>(taccScS_row(0)),
+                n_block * kBlockN + (tidx / 32 / AtomLayoutMS) * MMA_N_SdP * 16,
+                binfo.actual_seqlen_q,
+                binfo.actual_seqlen_k,
+                T_i,
+                AtomLayoutMS * 16,
+                params.unscale_softmax);
+        }
         if (Is_attn_mask) {
             flash::apply_attn_mask<Kernel_traits::TiledMmaSdP>(scores, tPgMask, tPcMask,
                                                                m_block == m_block_max - 1 ? m_residue : params.seqlen_q,
                                                                n_block == n_block_max - 1 ? n_residue : params.seqlen_k,
                                                                params.unscale_softmax);
-            tPgMask.data() = tPgMask.data() + (-kBlockM * params.seqlen_k);
+            tPgMask.data() = tPgMask.data() + (-kBlockM * params.mask_row_stride);
         }
         if (!Is_causal) {
             if (!Is_even_MN && (n_block + 1) * kBlockN >= binfo.actual_seqlen_k) {
@@ -918,6 +933,19 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
             for (int ni = 0; ni < size<1>(dS); ++ni) {
                 dS(mi, ni) = pointwise_mult(scores(mi, ni), dS(mi, ni), dP_sum(mi));
             }
+        }
+        if (params.attn_ds_ptr != nullptr) {
+            const uint32_t T_i = binfo.actual_seqlen_q;
+            const index_t ds_offset = params.bias_seq_offsets[bidb] + bidh * T_i * T_i;
+            flash::store_compact_ds(
+                dS,
+                reinterpret_cast<float *>(params.attn_ds_ptr) + ds_offset,
+                m_block * kBlockM + get<0>(taccScS_row(0)),
+                n_block * kBlockN + (tidx / 32 / AtomLayoutMS) * MMA_N_SdP * 16,
+                binfo.actual_seqlen_q,
+                binfo.actual_seqlen_k,
+                T_i,
+                AtomLayoutMS * 16);
         }
         // if (cute::thread0()) { print(dS); }
 

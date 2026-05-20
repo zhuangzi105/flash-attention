@@ -22,3 +22,8 @@ var/
 
 # IDE-related
 .idea/
+
+# Local build dependencies / temporary backups
+csrc/cutlass_v4/
+*.bak
+*.fa2_compact_bias_bak

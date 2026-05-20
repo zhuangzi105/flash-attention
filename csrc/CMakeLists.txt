@@ -58,6 +58,7 @@ add_library(flashattn SHARED
   )
 target_include_directories(flashattn PRIVATE
     flash_attn
+    flash_attn_with_bias_and_mask
     ${CUTLASS_3_DIR}/include)
 
 set(FA1_SOURCES_CU

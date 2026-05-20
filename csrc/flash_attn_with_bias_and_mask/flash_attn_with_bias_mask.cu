@@ -29,6 +29,29 @@
 #include "flash_attn_with_bias_mask.h"
 #include "fmha.h"
 #include "sm90/fmha_sm90_interface.h"
+
+// FA2 backward dispatch wrapper — implemented in capi/flash_attn.cu
+// Converts FMHA params to FA2 Flash_bwd_params and calls run_mha_bwd.
+extern "C" {
+bool fa2_bwd_with_compact_bias(const void* q_ptr, const void* k_ptr, const void* v_ptr,
+                                const void* o_ptr, const void* softmax_lse_ptr,
+                                uint32_t q_row_stride, uint32_t k_row_stride, uint32_t v_row_stride,
+                                uint32_t o_row_stride, uint32_t q_head_stride, uint32_t k_head_stride,
+                                uint32_t v_head_stride, uint32_t o_head_stride,
+                                int32_t* cu_seqlens_q, int32_t* cu_seqlens_k,
+                                int b, int seqlen_q, int seqlen_k, int d, int h,
+                                float scale_softmax, bool is_bf16, bool is_causal,
+                                void* attn_bias_ptr, int32_t* bias_seq_offsets,
+                                void* attn_mask_ptr,
+                                int mask_head_mod_size, int mask_seq_mod_size, int mask_row_stride,
+                                void* attn_ds_ptr,
+                                const void* do_ptr, void* dq_ptr, void* dk_ptr, void* dv_ptr,
+                                uint32_t do_row_stride, uint32_t dq_row_stride, uint32_t dk_row_stride,
+                                uint32_t dv_row_stride, uint32_t do_head_stride, uint32_t dq_head_stride,
+                                uint32_t dk_head_stride, uint32_t dv_head_stride,
+                                void* dq_accum_ptr, void* dsoftmax_sum,
+                                cudaStream_t stream);
+}
 #include "utils.h"
 #include "cuda_utils.h"
 #include <cmath>
@@ -294,6 +317,9 @@ bool run_fwd_with_bias_mask(Launch_params<FMHA_fprop_params> &launch_params,
         if (status) return true;
         // SM90 kernel returned false (stub/unsupported), fall through to SM80
     }
+    // Note: SM80 FA2 forward dispatch is not enabled yet because the FA2 fwd
+    // kernel's bias/mask gmem tile layout differs from FMHA's.  Only backward
+    // is routed to FA2 for now, which is the performance-critical path.
     if (launch_params.params.d == 32) {
         status = run_fmha_fwd_with_mask_bias_hdim32(launch_params, configure);
     } else if (launch_params.params.d == 64) {
@@ -377,6 +403,30 @@ bool run_bwd_with_bias_mask(FMHA_dgrad_params &params,
         status = run_fmha_bwd_with_mask_bias_sm90(sm90p, stream, workspace_ptr);
         if (status) return true;
         // SM90 kernel returned false, fall through to SM80
+    }
+    // SM80 FA2 dispatch: use FA2 run_mha_bwd for compact bias/mask backward
+    if (params.arch != 9
+        && params.bias_layout == 2
+        && params.d == 128
+        && workspace_ptr != nullptr) {
+        return fa2_bwd_with_compact_bias(
+            params.q_ptr, params.k_ptr, params.v_ptr, params.o_ptr, params.softmax_lse_ptr,
+            params.q_row_stride_in_elts, params.k_row_stride_in_elts, params.v_row_stride_in_elts,
+            params.o_row_stride_in_elts, params.q_head_stride_in_elts, params.k_head_stride_in_elts,
+            params.v_head_stride_in_elts, params.o_head_stride_in_elts,
+            params.cu_seqlens_q, params.cu_seqlens_k,
+            params.b, params.seqlen_q, params.seqlen_k, params.d, params.h,
+            params.scale_bmm1f, params.is_bf16, params.is_causal,
+            params.attn_bias_ptr, params.bias_seq_offsets,
+            params.attn_mask_ptr,
+            params.mask_head_mod_size, params.mask_seq_mod_size, params.mask_row_stride,
+            params.attn_ds_ptr,
+            params.do_ptr, params.dq_ptr, params.dk_ptr, params.dv_ptr,
+            params.dq_row_stride_in_elts, params.dq_row_stride_in_elts, params.dk_row_stride_in_elts,
+            params.dv_row_stride_in_elts, params.dq_head_stride_in_elts, params.dq_head_stride_in_elts,
+            params.dk_head_stride_in_elts, params.dv_head_stride_in_elts,
+            workspace_ptr, params.dsoftmax_sum,
+            stream);
     }
     if (params.d == 32) {
         status = run_fmha_bwd_with_mask_bias_hdim32(params, stream);
@@ -652,6 +702,15 @@ bool flash_attn_bwd_with_bias_and_mask_(
             uint64_t sem_size = 4096 * sizeof(int);  // generous semaphore space
             *workspace_size = std::max(*workspace_size, dqaccum_size + stats_size + sem_size);
         }
+        // FA2 seqk_parallel backward (arch != 9, compact bias, hdim128) always needs
+        // dq_accum workspace, even when loop=false.  The workspace is indexed as
+        // [b][h][seqlen_q_rounded][d_rounded] which can be larger than the FMHA
+        // allocation of [total_q][h][d].
+        if (dprops->major != 9 && head_size == 128 && bias_seq_offsets != nullptr) {
+            int seqlen_q_rounded = ((max_seqlen_q + 128 - 1) / 128) * 128;
+            uint64_t fa2_dqaccum = uint64_t(batch_size) * num_heads * seqlen_q_rounded * head_size * sizeof(float);
+            *workspace_size = std::max(*workspace_size, fa2_dqaccum);
+        }
         return true;
     }
 
@@ -714,7 +773,7 @@ bool flash_attn_bwd_with_bias_and_mask_(
                                     dv,
                                     const_cast<int32_t*>(cu_seqlens_q),
                                     const_cast<int32_t*>(cu_seqlens_k),
-                                    loop ? dq_tmp_ptr : nullptr,
+                                    dq_tmp_ptr,  // Always pass workspace: FA2 backward needs it even when loop=false
                                     const_cast<void*>(dout),
                                     const_cast<void*>(softmax_lse_ptr),
                                     dsoftmax_ptr,

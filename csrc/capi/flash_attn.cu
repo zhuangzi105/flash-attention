@@ -775,6 +775,167 @@ bool flash_attn_bwd_with_bias_and_mask(const void *q,              // total_q x 
                                               is_causal,
                                               bias_seq_offsets);
 }
+// ===== FA2 SM80 compact bias/mask backward dispatch wrapper =====
+// Called from flash_attn_with_bias_mask.cu when SM80 + bias_layout==2 + hdim==128.
+//
+// KEY FIX: Paddle CAPI rounds max_seqlen_q to 128 before passing it here,
+// so seqlen_q is the ROUNDED value (e.g., 256 for actual 129). But FA2
+// backward kernel uses params.seqlen_q for m_residue computation:
+//   m_residue = params.seqlen_q % kBlockM ? ... : kBlockM
+// With rounded value (256), m_residue=256%64=0->64, WRONG for actual 129
+// (should be 129%64=1). This causes apply_attn_mask to apply mask to
+// out-of-bounds Q rows, corrupting dK/dV gradients.
+// Fix: scan cu_seqlens to find actual max seqlen, set params.seqlen_q to
+// that, and relayout softmax_lse (stride must change from rounded to actual).
+extern "C" {
+
+bool fa2_bwd_with_compact_bias(const void* q_ptr, const void* k_ptr, const void* v_ptr,
+                                const void* o_ptr, const void* softmax_lse_ptr,
+                                uint32_t q_row_stride, uint32_t k_row_stride, uint32_t v_row_stride,
+                                uint32_t o_row_stride, uint32_t q_head_stride, uint32_t k_head_stride,
+                                uint32_t v_head_stride, uint32_t o_head_stride,
+                                int32_t* cu_seqlens_q, int32_t* cu_seqlens_k,
+                                int b, int seqlen_q, int seqlen_k, int d, int h,
+                                float scale_softmax, bool is_bf16, bool is_causal,
+                                void* attn_bias_ptr, int32_t* bias_seq_offsets,
+                                void* attn_mask_ptr,
+                                int mask_head_mod_size, int mask_seq_mod_size, int mask_row_stride,
+                                void* attn_ds_ptr,
+                                const void* do_ptr, void* dq_ptr, void* dk_ptr, void* dv_ptr,
+                                uint32_t do_row_stride, uint32_t dq_row_stride, uint32_t dk_row_stride,
+                                uint32_t dv_row_stride, uint32_t do_head_stride, uint32_t dq_head_stride,
+                                uint32_t dk_head_stride, uint32_t dv_head_stride,
+                                void* dq_accum_ptr, void* dsoftmax_sum,
+                                cudaStream_t stream) {
+    Flash_bwd_params params{};
+    params.q_ptr = const_cast<void*>(q_ptr);
+    params.k_ptr = const_cast<void*>(k_ptr);
+    params.v_ptr = const_cast<void*>(v_ptr);
+    params.o_ptr = const_cast<void*>(o_ptr);
+    params.softmax_lse_ptr = const_cast<void*>(softmax_lse_ptr);
+    params.q_row_stride = q_row_stride;
+    params.k_row_stride = k_row_stride;
+    params.v_row_stride = v_row_stride;
+    params.o_row_stride = o_row_stride;
+    params.q_head_stride = q_head_stride;
+    params.k_head_stride = k_head_stride;
+    params.v_head_stride = v_head_stride;
+    params.o_head_stride = o_head_stride;
+    params.cu_seqlens_q = cu_seqlens_q;
+    params.cu_seqlens_k = cu_seqlens_k;
+    params.b = b;
+    params.d = d;
+    // CRITICAL FIX: The workspace_ptr (passed as dq_accum_ptr) is sized for FMHA v1's
+    // layout (total_q * h * d), but FA2 expects b * h * seqlen_q_rounded * d_rounded.
+    // When actual seqlen < rounded seqlen, the workspace is too small -> buffer overflow!
+    // Fix: allocate a properly-sized dq_accum buffer for FA2.
+    int seqlen_q_rounded = ((seqlen_q + 128 - 1) / 128) * 128;
+    int seqlen_k_rounded = ((seqlen_k + 128 - 1) / 128) * 128;
+    int d_rounded = ((d + 32 - 1) / 32) * 32;
+    // Scan cu_seqlens to find actual max seqlen (for m_residue fix)
+    int actual_max_seqlen_q = seqlen_q;
+    int actual_max_seqlen_k = seqlen_k;
+    if (cu_seqlens_q != nullptr && b > 0) {
+        std::vector<int32_t> cu_q(b + 1);
+        cudaMemcpyAsync(cu_q.data(), cu_seqlens_q, (b + 1) * sizeof(int32_t),
+                        cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+        actual_max_seqlen_q = 0;
+        for (int i = 0; i < b; ++i) {
+            int sl = cu_q[i + 1] - cu_q[i];
+            if (sl > actual_max_seqlen_q) actual_max_seqlen_q = sl;
+        }
+    }
+    if (cu_seqlens_k != nullptr && b > 0) {
+        std::vector<int32_t> cu_k(b + 1);
+        cudaMemcpyAsync(cu_k.data(), cu_seqlens_k, (b + 1) * sizeof(int32_t),
+                        cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+        actual_max_seqlen_k = 0;
+        for (int i = 0; i < b; ++i) {
+            int sl = cu_k[i + 1] - cu_k[i];
+            if (sl > actual_max_seqlen_k) actual_max_seqlen_k = sl;
+        }
+    }
+    params.seqlen_q = actual_max_seqlen_q;
+    params.seqlen_k = actual_max_seqlen_k;
+    params.seqlen_q_rounded = seqlen_q_rounded;
+    params.seqlen_k_rounded = seqlen_k_rounded;
+    params.d_rounded = d_rounded;
+    params.h = h;
+    params.h_k = h;
+    params.h_h_k_ratio = 1;
+    params.scale_softmax = scale_softmax;
+    params.scale_softmax_log2 = scale_softmax * M_LOG2E;
+    params.unscale_softmax = 1.f / scale_softmax;
+    params.is_bf16 = is_bf16;
+    params.is_causal = is_causal;
+    params.p_dropout = 1.f;
+    params.p_dropout_in_uint8_t = 255;
+    params.rp_dropout = 1.f;
+    params.scale_softmax_rp_dropout = scale_softmax;
+    params.attn_bias_ptr = attn_bias_ptr;
+    params.bias_seq_offsets = bias_seq_offsets;
+    params.attn_mask_ptr = attn_mask_ptr;
+    params.mask_head_mod_size = mask_head_mod_size;
+    params.mask_seq_q_mod_size = mask_seq_mod_size;
+    params.mask_row_stride = mask_row_stride;
+    params.attn_ds_ptr = attn_ds_ptr;
+    params.do_ptr = const_cast<void*>(do_ptr);
+    params.dq_ptr = dq_ptr;
+    params.dk_ptr = dk_ptr;
+    params.dv_ptr = dv_ptr;
+    params.do_row_stride = do_row_stride;
+    params.dq_row_stride = dq_row_stride;
+    params.dk_row_stride = dk_row_stride;
+    params.dv_row_stride = dv_row_stride;
+    params.do_head_stride = do_head_stride;
+    params.dq_head_stride = dq_head_stride;
+    params.dk_head_stride = dk_head_stride;
+    params.dv_head_stride = dv_head_stride;
+    // Allocate FA2-sized dq_accum: [b, h, seqlen_q_rounded, d_rounded]
+    // The workspace_ptr from FMHA v1 is sized total_q*h*d, which is too small
+    // when total_q < b * seqlen_q_rounded.
+    void* fa2_dq_accum = nullptr;
+    size_t fa2_dq_accum_bytes = (size_t)b * h * seqlen_q_rounded * d_rounded * sizeof(float);
+    cudaMalloc(&fa2_dq_accum, fa2_dq_accum_bytes);
+    params.dq_accum_ptr = fa2_dq_accum;
+    params.dk_accum_ptr = nullptr;
+    params.dv_accum_ptr = nullptr;
+    // dsoftmax_sum: FA2 uses seqlen_q_rounded stride
+    void* fa2_dsoftmax_buf = nullptr;
+    if (seqlen_q_rounded > actual_max_seqlen_q) {
+        size_t dsoftmax_bytes = (size_t)b * h * seqlen_q_rounded * sizeof(float);
+        cudaMalloc(&fa2_dsoftmax_buf, dsoftmax_bytes);
+        params.dsoftmax_sum = fa2_dsoftmax_buf;
+    } else {
+        params.dsoftmax_sum = dsoftmax_sum;
+    }
+    // softmax_lse: FA2 reads with stride params.seqlen_q (actual value),
+    // but forward wrote with stride seqlen_q (rounded). Relayout when different.
+    void* fa2_lse_buf = nullptr;
+    if (actual_max_seqlen_q != seqlen_q && softmax_lse_ptr != nullptr) {
+        size_t lse_bytes = (size_t)b * h * actual_max_seqlen_q * sizeof(float);
+        cudaMalloc(&fa2_lse_buf, lse_bytes);
+        cudaMemcpy2DAsync(fa2_lse_buf, actual_max_seqlen_q * sizeof(float),
+                          softmax_lse_ptr, seqlen_q * sizeof(float),
+                          actual_max_seqlen_q * sizeof(float), b * h,
+                          cudaMemcpyDeviceToDevice, stream);
+        params.softmax_lse_ptr = fa2_lse_buf;
+    } else {
+        params.softmax_lse_ptr = const_cast<void*>(softmax_lse_ptr);
+    }
+    params.num_splits = 0;
+
+    run_mha_bwd(params, stream, false);
+    if (fa2_dq_accum) cudaFree(fa2_dq_accum);
+    if (fa2_dsoftmax_buf) cudaFree(fa2_dsoftmax_buf);
+    if (fa2_lse_buf) cudaFree(fa2_lse_buf);
+    return true;
+}
+
+}  // extern "C"
+
 #ifdef __cplusplus
 }
 #endif

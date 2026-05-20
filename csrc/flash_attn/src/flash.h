@@ -107,6 +107,14 @@ struct Flash_fwd_params : public Qkv_params {
     void * __restrict__ attn_mask_ptr;
     int mask_head_mod_size;
     int mask_seq_q_mod_size;
+    int mask_row_stride;
+
+    // Compact varlen bias matrix: [H * sum(T_i^2)] indexed by bias_seq_offsets.
+    void * __restrict__ attn_bias_ptr;
+    int * __restrict__ bias_seq_offsets;
+
+    // Compact varlen dS/dbias output, same layout as attn_bias_ptr.
+    void * __restrict__ attn_ds_ptr;
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
