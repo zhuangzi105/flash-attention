@@ -173,7 +173,7 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
 
     const index_t row_offset_mask = ((bidb * params.mask_head_mod_size
         + (bidh % params.mask_head_mod_size)) * params.mask_seq_q_mod_size
-        + (m_block * kBlockM % params.mask_seq_q_mod_size)) * params.seqlen_k
+        + (m_block * kBlockM % params.mask_seq_q_mod_size)) * params.mask_row_stride
         + (n_block_max - 1) * kBlockN;
 
     Tensor gQ = make_tensor(make_gmem_ptr(reinterpret_cast<Element *>(params.q_ptr) + row_offset_q),
@@ -191,7 +191,7 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
 
     Tensor gMask = make_tensor(make_gmem_ptr(reinterpret_cast<Element *>(params.attn_mask_ptr) + row_offset_mask),
                                Shape<Int<kBlockM>, Int<kBlockN>>{},
-                               make_stride(params.seqlen_k, _1{}));
+                               make_stride(params.mask_row_stride, _1{}));
 
     Tensor sQ = make_tensor(make_smem_ptr(reinterpret_cast<Element *>(smem_)),
                             typename Kernel_traits::SmemLayoutQ{});
@@ -338,7 +338,7 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
     unsigned long long offset = std::get<1>(seeds) + (bidb * params.h + bidh) * 32 + tidx % 32;
 
     // Save seed and offset for backward.
-    if (block_id == 0 && tidx == 0) {
+    if (params.rng_state != nullptr && block_id == 0 && tidx == 0) {
         params.rng_state[0] = seed;
         params.rng_state[1] = std::get<1>(seeds);
     }
@@ -379,6 +379,21 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
 
         // Reshape acc_s from (MMA=4, MMA_M, MMA_N) to (nrow=(2, MMA_M), ncol=(2, MMA_N))
         Tensor scores = make_tensor(acc_s.data(), flash::convert_layout_acc_rowcol(acc_s.layout()));
+
+        if (params.attn_bias_ptr != nullptr && params.bias_seq_offsets != nullptr) {
+            const uint32_t T_i = binfo.actual_seqlen_q;
+            const index_t bias_offset = params.bias_seq_offsets[bidb] + bidh * T_i * T_i;
+            flash::apply_compact_bias(
+                scores,
+                reinterpret_cast<Element *>(params.attn_bias_ptr) + bias_offset,
+                m_block * kBlockM + (tidx / 32) * 16 + (tidx % 32) / 4,
+                n_block * kBlockN,
+                binfo.actual_seqlen_q,
+                binfo.actual_seqlen_k,
+                T_i,
+                kNWarps * 16,
+                params.unscale_softmax);
+        }
 
         if (Is_attn_mask) {
             flash::apply_attn_mask<Kernel_traits::TiledMma>(scores, tPgMask, tPcMask,
@@ -492,6 +507,21 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
 
         // Reshape acc_s from (MMA=4, MMA_M, MMA_N) to (nrow=(2, MMA_M), ncol=(2, MMA_N))
         Tensor scores = make_tensor(acc_s.data(), flash::convert_layout_acc_rowcol(acc_s.layout()));
+
+        if (params.attn_bias_ptr != nullptr && params.bias_seq_offsets != nullptr) {
+            const uint32_t T_i = binfo.actual_seqlen_q;
+            const index_t bias_offset = params.bias_seq_offsets[bidb] + bidh * T_i * T_i;
+            flash::apply_compact_bias(
+                scores,
+                reinterpret_cast<Element *>(params.attn_bias_ptr) + bias_offset,
+                m_block * kBlockM + (tidx / 32) * 16 + (tidx % 32) / 4,
+                n_block * kBlockN,
+                binfo.actual_seqlen_q,
+                binfo.actual_seqlen_k,
+                T_i,
+                kNWarps * 16,
+                params.unscale_softmax);
+        }
 
         if (Is_attn_mask) {
             flash::apply_attn_mask<Kernel_traits::TiledMma>(scores, tPgMask, tPcMask,

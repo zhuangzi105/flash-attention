@@ -30,9 +30,23 @@
 #include "fmha.h"
 #include "sm90/fmha_sm90_interface.h"
 
-// FA2 backward dispatch wrapper — implemented in capi/flash_attn.cu
-// Converts FMHA params to FA2 Flash_bwd_params and calls run_mha_bwd.
+// FA2 forward/backward dispatch wrappers — implemented in capi/flash_attn.cu.
+// Convert FMHA params to FA2 Flash_fwd/bwd_params and call run_mha_fwd/bwd.
 extern "C" {
+bool fa2_fwd_with_compact_bias(const void* q_ptr, const void* k_ptr, const void* v_ptr,
+                                void* o_ptr, void* softmax_lse_ptr,
+                                uint32_t q_row_stride, uint32_t k_row_stride, uint32_t v_row_stride,
+                                uint32_t o_row_stride, uint32_t q_head_stride, uint32_t k_head_stride,
+                                uint32_t v_head_stride, uint32_t o_head_stride,
+                                int32_t* cu_seqlens_q, int32_t* cu_seqlens_k,
+                                int b, int seqlen_q, int seqlen_k, int d, int h,
+                                float scale_softmax, bool is_bf16, bool is_causal,
+                                void* attn_bias_ptr, int32_t* bias_seq_offsets,
+                                void* attn_mask_ptr,
+                                int mask_head_mod_size, int mask_seq_mod_size, int mask_row_stride,
+                                bool return_softmax, void* softmax_ptr,
+                                cudaStream_t stream);
+
 bool fa2_bwd_with_compact_bias(const void* q_ptr, const void* k_ptr, const void* v_ptr,
                                 const void* o_ptr, const void* softmax_lse_ptr,
                                 uint32_t q_row_stride, uint32_t k_row_stride, uint32_t v_row_stride,
@@ -53,6 +67,8 @@ bool fa2_bwd_with_compact_bias(const void* q_ptr, const void* k_ptr, const void*
                                 cudaStream_t stream);
 }
 #include "utils.h"
+#include <cstdlib>
+#include <cstring>
 #include "cuda_utils.h"
 #include <cmath>
 #include <limits>
@@ -65,7 +81,6 @@ bool fa2_bwd_with_compact_bias(const void* q_ptr, const void* k_ptr, const void*
 #include <mutex>
 #include <stdexcept>
 
-#include <cstring>
 #include <exception>
 #include <string>
 
@@ -87,6 +102,11 @@ bool fa2_bwd_with_compact_bias(const void* q_ptr, const void* k_ptr, const void*
         flash_attn_set_error(nullptr);                          \
         return false;                                           \
     }
+
+static bool env_flag_enabled(const char* name) {
+    const char* value = std::getenv(name);
+    return value != nullptr && std::strcmp(value, "1") == 0;
+}
 
 void set_params_fprop_with_bias_mask(FMHA_fprop_params &params,
                                      // sizes
@@ -317,9 +337,38 @@ bool run_fwd_with_bias_mask(Launch_params<FMHA_fprop_params> &launch_params,
         if (status) return true;
         // SM90 kernel returned false (stub/unsupported), fall through to SM80
     }
-    // Note: SM80 FA2 forward dispatch is not enabled yet because the FA2 fwd
-    // kernel's bias/mask gmem tile layout differs from FMHA's.  Only backward
-    // is routed to FA2 for now, which is the performance-critical path.
+    if (launch_params.params.arch != 9
+        && launch_params.params.bias_layout == 2
+        && (launch_params.params.d == 32 || launch_params.params.d == 64
+            || launch_params.params.d == 128)
+        && !configure) {
+        auto &p = launch_params.params;
+        if (env_flag_enabled("FA2_COMPACT_DEBUG")) {
+            fprintf(stderr,
+                    "[FA2_COMPACT_FORWARD] b=%d h=%d d=%d seqlen_q=%d seqlen_k=%d total_q=%d total_k=%d scale=%f causal=%d bf16=%d q_stride=%u/%u k_stride=%u/%u v_stride=%u/%u o_stride=%u/%u mask_mod=%d/%d mask_row=%d bias=%p mask=%p lse=%p\n",
+                    p.b, p.h, p.d, p.seqlen_q, p.seqlen_k, p.total_q, p.total_k,
+                    p.scale_bmm1f, p.is_causal, p.is_bf16,
+                    p.q_row_stride_in_elts, p.q_head_stride_in_elts,
+                    p.k_row_stride_in_elts, p.k_head_stride_in_elts,
+                    p.v_row_stride_in_elts, p.v_head_stride_in_elts,
+                    p.o_row_stride_in_elts, p.o_head_stride_in_elts,
+                    p.mask_head_mod_size, p.mask_seq_mod_size, p.mask_row_stride,
+                    p.attn_bias_ptr, p.attn_mask_ptr, p.softmax_lse_ptr);
+        }
+        return fa2_fwd_with_compact_bias(
+            p.q_ptr, p.k_ptr, p.v_ptr, p.o_ptr, p.softmax_lse_ptr,
+            p.q_row_stride_in_elts, p.k_row_stride_in_elts, p.v_row_stride_in_elts,
+            p.o_row_stride_in_elts, p.q_head_stride_in_elts, p.k_head_stride_in_elts,
+            p.v_head_stride_in_elts, p.o_head_stride_in_elts,
+            p.cu_seqlens_q, p.cu_seqlens_k,
+            p.b, p.seqlen_q, p.seqlen_k, p.d, p.h,
+            p.scale_bmm1f, p.is_bf16, p.is_causal,
+            p.attn_bias_ptr, p.bias_seq_offsets,
+            p.attn_mask_ptr,
+            p.mask_head_mod_size, p.mask_seq_mod_size, p.mask_row_stride,
+            false, nullptr,
+            launch_params.stream);
+    }
     if (launch_params.params.d == 32) {
         status = run_fmha_fwd_with_mask_bias_hdim32(launch_params, configure);
     } else if (launch_params.params.d == 64) {
@@ -405,12 +454,30 @@ bool run_bwd_with_bias_mask(FMHA_dgrad_params &params,
         // SM90 kernel returned false, fall through to SM80
     }
     // SM80 FA2 dispatch: use FA2 run_mha_bwd for compact bias/mask backward.
-    // FA2 backward has hdim256 kernels, but compact forward still uses FMHA v1,
-    // whose bias/mask path currently supports only hdim32/64/128.
-    if (params.arch != 9
+    const bool enable_fa2_bwd = params.d == 32 || params.d == 64 || params.d == 128;
+    const bool use_fa2_bwd = params.arch != 9
         && params.bias_layout == 2
-        && (params.d == 32 || params.d == 64 || params.d == 128)
-        && workspace_ptr != nullptr) {
+        && enable_fa2_bwd
+        && workspace_ptr != nullptr;
+    if (use_fa2_bwd) {
+        if (env_flag_enabled("FA2_COMPACT_DEBUG")) {
+            fprintf(stderr,
+                    "[FA2_COMPACT_BWD] b=%d h=%d d=%d seqlen_q=%d seqlen_k=%d total_q=%d total_k=%d scale=%f causal=%d bf16=%d q_stride=%u/%u k_stride=%u/%u v_stride=%u/%u o_stride=%u/%u do_stride=%u/%u dq_stride=%u/%u dk_stride=%u/%u dv_stride=%u/%u mask_mod=%d/%d mask_row=%d bias=%p mask=%p lse=%p ds=%p\n",
+                    params.b, params.h, params.d, params.seqlen_q, params.seqlen_k,
+                    params.total_q, params.total_k, params.scale_bmm1f,
+                    params.is_causal, params.is_bf16,
+                    params.q_row_stride_in_elts, params.q_head_stride_in_elts,
+                    params.k_row_stride_in_elts, params.k_head_stride_in_elts,
+                    params.v_row_stride_in_elts, params.v_head_stride_in_elts,
+                    params.o_row_stride_in_elts, params.o_head_stride_in_elts,
+                    params.dq_row_stride_in_elts, params.dq_head_stride_in_elts,
+                    params.dq_row_stride_in_elts, params.dq_head_stride_in_elts,
+                    params.dk_row_stride_in_elts, params.dk_head_stride_in_elts,
+                    params.dv_row_stride_in_elts, params.dv_head_stride_in_elts,
+                    params.mask_head_mod_size, params.mask_seq_mod_size, params.mask_row_stride,
+                    params.attn_bias_ptr, params.attn_mask_ptr,
+                    params.softmax_lse_ptr, params.attn_ds_ptr);
+        }
         return fa2_bwd_with_compact_bias(
             params.q_ptr, params.k_ptr, params.v_ptr, params.o_ptr, params.softmax_lse_ptr,
             params.q_row_stride_in_elts, params.k_row_stride_in_elts, params.v_row_stride_in_elts,
@@ -817,4 +884,3 @@ bool flash_attn_bwd_with_bias_and_mask_(
 #ifdef __cplusplus
 }
 #endif
-
