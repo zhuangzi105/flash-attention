@@ -45,6 +45,7 @@ bool fa2_fwd_with_compact_bias(const void* q_ptr, const void* k_ptr, const void*
                                 void* attn_mask_ptr,
                                 int mask_head_mod_size, int mask_seq_mod_size, int mask_row_stride,
                                 bool return_softmax, void* softmax_ptr,
+                                void* workspace_ptr,
                                 cudaStream_t stream);
 
 bool fa2_bwd_with_compact_bias(const void* q_ptr, const void* k_ptr, const void* v_ptr,
@@ -367,6 +368,7 @@ bool run_fwd_with_bias_mask(Launch_params<FMHA_fprop_params> &launch_params,
             p.attn_mask_ptr,
             p.mask_head_mod_size, p.mask_seq_mod_size, p.mask_row_stride,
             false, nullptr,
+            workspace_ptr,
             launch_params.stream);
     }
     if (launch_params.params.d == 32) {
@@ -571,6 +573,10 @@ bool flash_attn_fwd_with_bias_and_mask_(
     // nullptr out to calculate workspace size
     if (out == nullptr) {
         uint64_t ws = loop ? uint64_t(total_q) * num_heads * head_size * sizeof(float) : 0;
+        if (dprops->major != 9 && (head_size == 32 || head_size == 64 || head_size == 128)) {
+            uint64_t fa2_lse_tmp = uint64_t(batch_size) * num_heads * max_seqlen_q * sizeof(float);
+            ws = std::max(ws, fa2_lse_tmp);
+        }
         // SM90 path needs workspace for temporary LSE buffer (FA3 varlen LSE layout)
         // Note: SM100+ uses SM80 kernel, so only SM90 (major == 9) needs this extra workspace
         if (dprops->major == 9 && head_size == 128) {
@@ -775,10 +781,16 @@ bool flash_attn_bwd_with_bias_and_mask_(
         // dq_accum workspace, even when loop=false.  The workspace is indexed as
         // [b][h][seqlen_q_rounded][d_rounded] which can be larger than the FMHA
         // allocation of [total_q][h][d].
-        if (dprops->major != 9 && (head_size == 32 || head_size == 64 || head_size == 128) && bias_seq_offsets != nullptr) {
+        if (dprops->major != 9 && (head_size == 32 || head_size == 64 || head_size == 128)) {
             int seqlen_q_rounded = ((max_seqlen_q + 128 - 1) / 128) * 128;
-            uint64_t fa2_dqaccum = uint64_t(batch_size) * num_heads * seqlen_q_rounded * head_size * sizeof(float);
-            *workspace_size = std::max(*workspace_size, fa2_dqaccum);
+            int d_rounded = ((head_size + 31) / 32) * 32;
+            uint64_t fa2_dqaccum = uint64_t(batch_size) * num_heads * seqlen_q_rounded * d_rounded * sizeof(float);
+            uint64_t fa2_dsoftmax = uint64_t(batch_size) * num_heads * seqlen_q_rounded * sizeof(float);
+            uint64_t fa2_lse = uint64_t(batch_size) * num_heads * max_seqlen_q * sizeof(float);
+            uint64_t fa2_workspace = ((fa2_dqaccum + 255) / 256) * 256
+                                    + ((fa2_dsoftmax + 255) / 256) * 256
+                                    + ((fa2_lse + 255) / 256) * 256;
+            *workspace_size = std::max(*workspace_size, fa2_workspace);
         }
         return true;
     }

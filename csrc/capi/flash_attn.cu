@@ -24,6 +24,7 @@
 #include <cstring>
 #include <exception>
 #include <string>
+#include <cstdint>
 
 #define ASSERT_CHECK(__cond)                             \
       do {                                               \
@@ -64,6 +65,14 @@ const char *flash_attn_error() {
 
 #define FLASHATTNLIB_BEGIN_FUNC try {
 #define FLASHATTNLIB_END_FUNC } catch (::std::exception &__e) { flash_attn_set_error(__e.what()); return false; } catch (...) { flash_attn_set_error(nullptr); return false; }
+
+static inline size_t align_up(size_t value, size_t alignment) {
+  return (value + alignment - 1) / alignment * alignment;
+}
+
+static inline void* offset_ptr(void* base, size_t offset) {
+  return static_cast<void*>(static_cast<char*>(base) + offset);
+}
 
 #define CHECK_FWD_EXECTUABLE(__seqlen_q, __seqlen_k)                     \
       auto dprops = at::cuda::getCurrentDeviceProperties();              \
@@ -801,6 +810,7 @@ bool fa2_fwd_with_compact_bias(const void* q_ptr, const void* k_ptr, const void*
                                 void* attn_mask_ptr,
                                 int mask_head_mod_size, int mask_seq_mod_size, int mask_row_stride,
                                 bool return_softmax, void* softmax_ptr,
+                                void* workspace_ptr,
                                 cudaStream_t stream) {
     Flash_fwd_params params{};
     int actual_max_seqlen_q = seqlen_q;
@@ -832,9 +842,15 @@ bool fa2_fwd_with_compact_bias(const void* q_ptr, const void* k_ptr, const void*
     int seqlen_k_rounded = ((actual_max_seqlen_k + 128 - 1) / 128) * 128;
     void* fa2_lse_buf = nullptr;
     void* fa2_lse_ptr = softmax_lse_ptr;
+    bool fa2_lse_from_workspace = false;
     if (actual_max_seqlen_q != seqlen_q && softmax_lse_ptr != nullptr) {
         const size_t lse_bytes = (size_t)b * h * actual_max_seqlen_q * sizeof(float);
-        cudaMalloc(&fa2_lse_buf, lse_bytes);
+        if (workspace_ptr != nullptr) {
+            fa2_lse_buf = workspace_ptr;
+            fa2_lse_from_workspace = true;
+        } else {
+            cudaMalloc(&fa2_lse_buf, lse_bytes);
+        }
         fa2_lse_ptr = fa2_lse_buf;
     }
     set_params_fprop(params,
@@ -881,7 +897,7 @@ bool fa2_fwd_with_compact_bias(const void* q_ptr, const void* k_ptr, const void*
                           actual_max_seqlen_q * sizeof(float), b * h,
                           cudaMemcpyDeviceToDevice, stream);
     }
-    if (fa2_lse_buf != nullptr) {
+    if (fa2_lse_buf != nullptr && !fa2_lse_from_workspace) {
         cudaFree(fa2_lse_buf);
     }
     return true;
@@ -994,16 +1010,31 @@ bool fa2_bwd_with_compact_bias(const void* q_ptr, const void* k_ptr, const void*
     // when total_q < b * seqlen_q_rounded.
     void* fa2_dq_accum = nullptr;
     size_t fa2_dq_accum_bytes = (size_t)b * h * params.seqlen_q_rounded * d_rounded * sizeof(float);
-    cudaMalloc(&fa2_dq_accum, fa2_dq_accum_bytes);
+    size_t workspace_offset = 0;
+    bool fa2_dq_accum_from_workspace = false;
+    if (dq_accum_ptr != nullptr) {
+        fa2_dq_accum = offset_ptr(dq_accum_ptr, workspace_offset);
+        workspace_offset += align_up(fa2_dq_accum_bytes, 256);
+        fa2_dq_accum_from_workspace = true;
+    } else {
+        cudaMalloc(&fa2_dq_accum, fa2_dq_accum_bytes);
+    }
     params.dq_accum_ptr = fa2_dq_accum;
     cudaMemsetAsync(fa2_dq_accum, 0, fa2_dq_accum_bytes, stream);
     params.dk_accum_ptr = nullptr;
     params.dv_accum_ptr = nullptr;
     // dsoftmax_sum: FA2 uses seqlen_q_rounded stride
     void* fa2_dsoftmax_buf = nullptr;
+    bool fa2_dsoftmax_from_workspace = false;
     if (params.seqlen_q_rounded > actual_max_seqlen_q) {
         size_t dsoftmax_bytes = (size_t)b * h * params.seqlen_q_rounded * sizeof(float);
-        cudaMalloc(&fa2_dsoftmax_buf, dsoftmax_bytes);
+        if (dq_accum_ptr != nullptr) {
+            fa2_dsoftmax_buf = offset_ptr(dq_accum_ptr, workspace_offset);
+            workspace_offset += align_up(dsoftmax_bytes, 256);
+            fa2_dsoftmax_from_workspace = true;
+        } else {
+            cudaMalloc(&fa2_dsoftmax_buf, dsoftmax_bytes);
+        }
         fill_float_kernel<<<(dsoftmax_bytes / sizeof(float) + 255) / 256, 256, 0, stream>>>(
             reinterpret_cast<float*>(fa2_dsoftmax_buf), dsoftmax_bytes / sizeof(float), 0.f);
         params.dsoftmax_sum = fa2_dsoftmax_buf;
@@ -1013,9 +1044,16 @@ bool fa2_bwd_with_compact_bias(const void* q_ptr, const void* k_ptr, const void*
     // softmax_lse: FA2 reads with stride params.seqlen_q (actual value),
     // but forward wrote with stride seqlen_q (rounded). Relayout when different.
     void* fa2_lse_buf = nullptr;
+    bool fa2_lse_from_workspace = false;
     if (actual_max_seqlen_q != seqlen_q && softmax_lse_ptr != nullptr) {
         size_t lse_bytes = (size_t)b * h * actual_max_seqlen_q * sizeof(float);
-        cudaMalloc(&fa2_lse_buf, lse_bytes);
+        if (dq_accum_ptr != nullptr) {
+            fa2_lse_buf = offset_ptr(dq_accum_ptr, workspace_offset);
+            workspace_offset += align_up(lse_bytes, 256);
+            fa2_lse_from_workspace = true;
+        } else {
+            cudaMalloc(&fa2_lse_buf, lse_bytes);
+        }
         cudaMemcpy2DAsync(fa2_lse_buf, actual_max_seqlen_q * sizeof(float),
                           softmax_lse_ptr, seqlen_q * sizeof(float),
                           actual_max_seqlen_q * sizeof(float), b * h,
@@ -1027,9 +1065,9 @@ bool fa2_bwd_with_compact_bias(const void* q_ptr, const void* k_ptr, const void*
     params.num_splits = 0;
 
     run_mha_bwd(params, stream, false);
-    if (fa2_dq_accum) cudaFree(fa2_dq_accum);
-    if (fa2_dsoftmax_buf) cudaFree(fa2_dsoftmax_buf);
-    if (fa2_lse_buf) cudaFree(fa2_lse_buf);
+    if (fa2_dq_accum && !fa2_dq_accum_from_workspace) cudaFree(fa2_dq_accum);
+    if (fa2_dsoftmax_buf && !fa2_dsoftmax_from_workspace) cudaFree(fa2_dsoftmax_buf);
+    if (fa2_lse_buf && !fa2_lse_from_workspace) cudaFree(fa2_lse_buf);
     return true;
 }
 

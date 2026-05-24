@@ -12,6 +12,10 @@ cudaDeviceProp* GetDeviceProperties(int id) {
   }
 
   static thread_local cudaDeviceProp device_prop;
-  FMHA_CHECK_CUDA(cudaGetDeviceProperties(&device_prop, id));
+  static thread_local int cached_device_id = -1;
+  if (cached_device_id != id) {
+    FMHA_CHECK_CUDA(cudaGetDeviceProperties(&device_prop, id));
+    cached_device_id = id;
+  }
   return &device_prop;
 }

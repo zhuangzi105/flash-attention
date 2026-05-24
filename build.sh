@@ -12,17 +12,22 @@
 #   bash build.sh                   # default build
 #   bash build.sh -j16              # custom parallelism
 #   bash build.sh clean             # clean build
+#   GCC_ROOT=/opt/compiler/gcc-8.2 CUDA_ROOT=/home/work/cuda-12.3 \
+#     NVCC_ARCH_BIN=70-80-90 BUILD_DIR=build.cuda123 bash build.sh -j40
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BUILD_DIR="${SCRIPT_DIR}/build"
+BUILD_DIR="${BUILD_DIR:-${SCRIPT_DIR}/build}"
 
 # ---- Toolchain configuration (must match PaddleBox compile.sh) ----
-# GCC 10
-export PATH=/opt/compiler/gcc-10/bin:$PATH
-export CMAKE_CXX_COMPILER=/opt/compiler/gcc-10/bin/g++
-export CMAKE_C_COMPILER=/opt/compiler/gcc-10/bin/gcc
+# GCC 10 by default. Override GCC_ROOT when building a different PaddleBox
+# toolchain cache, e.g. GCC_ROOT=/opt/compiler/gcc-8.2 for CUDA 12.3.
+GCC_ROOT="${GCC_ROOT:-/opt/compiler/gcc-10}"
+export PATH=${GCC_ROOT}/bin:$PATH
+export CMAKE_CXX_COMPILER=${GCC_ROOT}/bin/g++
+export CMAKE_C_COMPILER=${GCC_ROOT}/bin/gcc
+export CUDAHOSTCXX=${GCC_ROOT}/bin/g++
 
 # CUDA 12.8
 CUDA_ROOT=${CUDA_ROOT:-/home/work/cuda-12.8}
@@ -37,7 +42,18 @@ if [ ! -x "$CMAKE_BIN" ]; then
     echo "Set CMAKE_BIN to a cmake >= 3.16 binary path"
     exit 1
 fi
-NVCC_ARCH_BIN="70-80-90-100"
+NVCC_ARCH_BIN="${NVCC_ARCH_BIN:-70-80-90-100}"
+
+# Keep standalone builds aligned with PaddleBox's flashattn ExternalProject
+# arguments. The static lib flags avoid adding libstdc++/libgcc_s runtime
+# dependencies to the precompiled cache, and the Release flags make the host
+# side use the same -O3/-DNDEBUG settings as PaddleBox.
+FLASHATTN_C_FLAGS="${FLASHATTN_C_FLAGS:--static-libgcc -static-libstdc++}"
+FLASHATTN_C_FLAGS_RELEASE="${FLASHATTN_C_FLAGS_RELEASE:--O3 -DNDEBUG}"
+FLASHATTN_CXX_FLAGS="${FLASHATTN_CXX_FLAGS:--std=c++17 -static-libgcc -static-libstdc++}"
+FLASHATTN_CXX_FLAGS_RELEASE="${FLASHATTN_CXX_FLAGS_RELEASE:--O3 -DNDEBUG}"
+FLASHATTN_CUDA_FLAGS_RELEASE="${FLASHATTN_CUDA_FLAGS_RELEASE:--O3 -DNDEBUG}"
+FLASHATTN_SHARED_LINKER_FLAGS="${FLASHATTN_SHARED_LINKER_FLAGS:--static-libgcc -static-libstdc++}"
 
 # Handle clean
 if [ "${1:-}" = "clean" ]; then
@@ -61,8 +77,13 @@ echo "============================================"
 echo "Building libflashattn.so"
 echo "  GCC:  $(g++ --version | head -1)"
 echo "  CUDA: $(nvcc --version | tail -1)"
+echo "  BUILD_DIR: $BUILD_DIR"
 echo "  ARCH: $NVCC_ARCH_BIN"
 echo "  JOBS: $JOBS"
+echo "  CXX_FLAGS: ${FLASHATTN_CXX_FLAGS}"
+echo "  CXX_RELEASE: ${FLASHATTN_CXX_FLAGS_RELEASE}"
+echo "  CUDA_RELEASE: ${FLASHATTN_CUDA_FLAGS_RELEASE}"
+echo "  LINK_FLAGS: ${FLASHATTN_SHARED_LINKER_FLAGS}"
 echo "============================================"
 
 mkdir -p "$BUILD_DIR"
@@ -83,8 +104,15 @@ if [ ! -f "${CUTLASS_V4_DIR}/include/cutlass/cutlass.h" ]; then
 fi
 
 "$CMAKE_BIN" "${SCRIPT_DIR}/csrc" \
-    -DCMAKE_CXX_COMPILER=/opt/compiler/gcc-10/bin/g++ \
-    -DCMAKE_C_COMPILER=/opt/compiler/gcc-10/bin/gcc \
+    -DCMAKE_CXX_COMPILER=${GCC_ROOT}/bin/g++ \
+    -DCMAKE_C_COMPILER=${GCC_ROOT}/bin/gcc \
+    -DCMAKE_CUDA_HOST_COMPILER=${GCC_ROOT}/bin/g++ \
+    -DCMAKE_C_FLAGS="${FLASHATTN_C_FLAGS}" \
+    -DCMAKE_C_FLAGS_RELEASE="${FLASHATTN_C_FLAGS_RELEASE}" \
+    -DCMAKE_CXX_FLAGS="${FLASHATTN_CXX_FLAGS}" \
+    -DCMAKE_CXX_FLAGS_RELEASE="${FLASHATTN_CXX_FLAGS_RELEASE}" \
+    -DCMAKE_CUDA_FLAGS_RELEASE="${FLASHATTN_CUDA_FLAGS_RELEASE}" \
+    -DCMAKE_SHARED_LINKER_FLAGS="${FLASHATTN_SHARED_LINKER_FLAGS}" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_CUDA_COMPILER=${CUDA_ROOT}/bin/nvcc \
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
