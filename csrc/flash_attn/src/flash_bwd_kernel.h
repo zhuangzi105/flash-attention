@@ -450,8 +450,8 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
 
     // umiswing: residue is for predication of additional mask gmem access.
     // Additional mask for varlen qkv is supported, but a varlen mask is not supported.
-    const int m_residue = params.seqlen_q % kBlockM ? params.seqlen_q % kBlockM : kBlockM;
-    const int n_residue = params.seqlen_k % kBlockN ? params.seqlen_k % kBlockN : kBlockN;
+    const int m_residue = binfo.actual_seqlen_q % kBlockM ? binfo.actual_seqlen_q % kBlockM : kBlockM;
+    const int n_residue = binfo.actual_seqlen_k % kBlockN ? binfo.actual_seqlen_k % kBlockN : kBlockN;
 
     const int m_block_max = cute::ceil_div(binfo.actual_seqlen_q, kBlockM);
     const int n_block_max = cute::ceil_div(binfo.actual_seqlen_k, kBlockN);
