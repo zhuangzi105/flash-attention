@@ -52,6 +52,18 @@ set(FA2_SOURCES_CU
      flash_attn/src/flash_bwd_hdim256_bf16_sm80.cu
   )
 
+# CUDA 12.3 ptxas can segfault while optimizing the large FA2 forward
+# head-dim 224/256 kernels. Keep this workaround narrow so common D=128
+# kernels and CUDA 12.8/B200 builds still use the default ptxas optimizer.
+if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_LESS "12.8")
+  set_source_files_properties(
+      flash_attn/src/flash_fwd_hdim224_fp16_sm80.cu
+      flash_attn/src/flash_fwd_hdim224_bf16_sm80.cu
+      flash_attn/src/flash_fwd_hdim256_fp16_sm80.cu
+      flash_attn/src/flash_fwd_hdim256_bf16_sm80.cu
+      PROPERTIES COMPILE_OPTIONS "-Xptxas;-O1")
+endif()
+
 add_library(flashattn SHARED
     capi/flash_attn.cu
     ${FA2_SOURCES_CU}
