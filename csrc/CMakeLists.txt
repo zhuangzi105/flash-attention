@@ -34,6 +34,8 @@ set(FA2_SOURCES_CU
      flash_attn/src/flash_fwd_hdim224_bf16_sm80.cu
      flash_attn/src/flash_fwd_hdim256_fp16_sm80.cu
      flash_attn/src/flash_fwd_hdim256_bf16_sm80.cu
+     flash_attn/src/flash_fwd_hdim256_default_fp16_sm80.cu
+     flash_attn/src/flash_fwd_hdim256_default_bf16_sm80.cu
      flash_attn/src/flash_bwd_hdim32_fp16_sm80.cu
      flash_attn/src/flash_bwd_hdim32_bf16_sm80.cu
      flash_attn/src/flash_bwd_hdim64_fp16_sm80.cu
@@ -61,6 +63,8 @@ if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_LESS "12.8")
       flash_attn/src/flash_fwd_hdim224_bf16_sm80.cu
       flash_attn/src/flash_fwd_hdim256_fp16_sm80.cu
       flash_attn/src/flash_fwd_hdim256_bf16_sm80.cu
+      flash_attn/src/flash_fwd_hdim256_default_fp16_sm80.cu
+      flash_attn/src/flash_fwd_hdim256_default_bf16_sm80.cu
       PROPERTIES COMPILE_OPTIONS "-Xptxas;-O1")
 endif()
 

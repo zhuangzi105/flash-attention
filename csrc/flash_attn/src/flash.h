@@ -161,4 +161,6 @@ struct Flash_bwd_params : public Flash_fwd_params {
 
 template<typename T, int Headdim> void run_mha_fwd_(Flash_fwd_params &params, cudaStream_t stream);
 
+extern thread_local bool flash_fwd_force_hdim256_64x64;
+
 template<typename T, int Headdim> void run_mha_bwd_(Flash_bwd_params &params, cudaStream_t stream, const bool configure);

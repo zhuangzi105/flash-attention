@@ -338,11 +338,17 @@ bool run_fwd_with_bias_mask(Launch_params<FMHA_fprop_params> &launch_params,
         if (status) return true;
         // SM90 kernel returned false (stub/unsupported), fall through to SM80
     }
-    if (launch_params.params.arch != 9
-        && launch_params.params.bias_layout == 2
-        && (launch_params.params.d == 32 || launch_params.params.d == 64
-            || launch_params.params.d == 128)
-        && !configure) {
+    const bool enable_fa2_fwd =
+        launch_params.params.d == 32 || launch_params.params.d == 64 ||
+        launch_params.params.d == 128 || launch_params.params.d == 256;
+    const bool use_fa2_fwd =
+        !configure &&
+        enable_fa2_fwd &&
+        (launch_params.params.bias_layout == 2 ||
+         (launch_params.params.d == 256 &&
+          launch_params.params.attn_bias_ptr == nullptr)) &&
+        (launch_params.params.arch != 9 || launch_params.params.d == 256);
+    if (use_fa2_fwd) {
         auto &p = launch_params.params;
         if (env_flag_enabled("FA2_COMPACT_DEBUG")) {
             fprintf(stderr,
@@ -455,12 +461,17 @@ bool run_bwd_with_bias_mask(FMHA_dgrad_params &params,
         if (status) return true;
         // SM90 kernel returned false, fall through to SM80
     }
-    // SM80 FA2 dispatch: use FA2 run_mha_bwd for compact bias/mask backward.
-    const bool enable_fa2_bwd = params.d == 32 || params.d == 64 || params.d == 128;
-    const bool use_fa2_bwd = params.arch != 9
-        && params.bias_layout == 2
-        && enable_fa2_bwd
-        && workspace_ptr != nullptr;
+    // FA2 dispatch: use run_mha_bwd for compact bias/mask backward. SM90 keeps
+    // its dedicated hdim128 kernel, but hdim256 falls back to FA2 as requested.
+    const bool enable_fa2_bwd =
+        params.d == 32 || params.d == 64 || params.d == 128 ||
+        params.d == 256;
+    const bool use_fa2_bwd =
+        enable_fa2_bwd &&
+        (params.bias_layout == 2 ||
+         (params.d == 256 && params.attn_bias_ptr == nullptr)) &&
+        (params.arch != 9 || params.d == 256) &&
+        workspace_ptr != nullptr;
     if (use_fa2_bwd) {
         if (env_flag_enabled("FA2_COMPACT_DEBUG")) {
             fprintf(stderr,
@@ -498,6 +509,9 @@ bool run_bwd_with_bias_mask(FMHA_dgrad_params &params,
             params.dk_head_stride_in_elts, params.dv_head_stride_in_elts,
             workspace_ptr, params.dsoftmax_sum,
             stream);
+    }
+    if (params.d == 256) {
+        return false;
     }
     if (params.d == 32) {
         status = run_fmha_bwd_with_mask_bias_hdim32(params, stream);
@@ -556,7 +570,10 @@ bool flash_attn_fwd_with_bias_and_mask_(
 
     FLASH_ATTN_ASSERT_CHECK(is_sm8x || is_sm75 || is_sm90_or_larger);
     FLASH_ATTN_ASSERT_CHECK(batch_size > 0);
-    FLASH_ATTN_ASSERT_CHECK((head_size % 8 == 0) && (head_size <= 128));
+    FLASH_ATTN_ASSERT_CHECK((head_size % 8 == 0) && (head_size <= 256));
+    if (head_size > 128) {
+        FLASH_ATTN_ASSERT_CHECK(is_sm8x || is_sm90_or_larger);
+    }
 
     int blocksize_c = head_size > 64 ? 128 : 256;
     // Need to round max_seqlen_k to multiples of blocksize_c
@@ -573,7 +590,9 @@ bool flash_attn_fwd_with_bias_and_mask_(
     // nullptr out to calculate workspace size
     if (out == nullptr) {
         uint64_t ws = loop ? uint64_t(total_q) * num_heads * head_size * sizeof(float) : 0;
-        if (dprops->major != 9 && (head_size == 32 || head_size == 64 || head_size == 128)) {
+        if ((dprops->major != 9 &&
+             (head_size == 32 || head_size == 64 || head_size == 128)) ||
+            head_size == 256) {
             uint64_t fa2_lse_tmp = uint64_t(batch_size) * num_heads * max_seqlen_q * sizeof(float);
             ws = std::max(ws, fa2_lse_tmp);
         }
@@ -651,6 +670,9 @@ bool flash_attn_fwd_with_bias_and_mask_(
         launch_params.params.bias_layout = 2;
         launch_params.params.bias_seq_offsets = const_cast<int32_t*>(bias_seq_offsets);
     }
+    FLASH_ATTN_ASSERT_CHECK(
+        head_size <= 128 || launch_params.params.bias_layout == 2 ||
+        launch_params.params.attn_bias_ptr == nullptr);
     // SM90 arch dispatch fields
     launch_params.params.arch = dprops->major;
     launch_params.params.num_sm = dprops->multiProcessorCount;
@@ -717,7 +739,7 @@ bool flash_attn_bwd_with_bias_and_mask_(
     bool is_dropout = p_dropout > 0.0;
 
     FLASH_ATTN_ASSERT_CHECK(batch_size > 0);
-    FLASH_ATTN_ASSERT_CHECK((head_size % 8 == 0) && (head_size <= 128));
+    FLASH_ATTN_ASSERT_CHECK((head_size % 8 == 0) && (head_size <= 256));
     if (head_size > 64) {  // TODO: eventually we should support SM86 and SM70 with d=128 as well
         FLASH_ATTN_ASSERT_CHECK(is_sm80 || is_sm90_or_larger);
     }
@@ -781,7 +803,9 @@ bool flash_attn_bwd_with_bias_and_mask_(
         // dq_accum workspace, even when loop=false.  The workspace is indexed as
         // [b][h][seqlen_q_rounded][d_rounded] which can be larger than the FMHA
         // allocation of [total_q][h][d].
-        if (dprops->major != 9 && (head_size == 32 || head_size == 64 || head_size == 128)) {
+        if ((dprops->major != 9 &&
+             (head_size == 32 || head_size == 64 || head_size == 128)) ||
+            head_size == 256) {
             int seqlen_q_rounded = ((max_seqlen_q + 128 - 1) / 128) * 128;
             int d_rounded = ((head_size + 31) / 32) * 32;
             uint64_t fa2_dqaccum = uint64_t(batch_size) * num_heads * seqlen_q_rounded * d_rounded * sizeof(float);
@@ -878,6 +902,10 @@ bool flash_attn_bwd_with_bias_and_mask_(
         params.bias_layout = 2;
         params.bias_seq_offsets = const_cast<int32_t*>(bias_seq_offsets);
     }
+    FLASH_ATTN_ASSERT_CHECK(head_size <= 128 || params.bias_layout == 2 ||
+                            params.attn_bias_ptr == nullptr);
+    FLASH_ATTN_ASSERT_CHECK(
+        head_size != 256 || workspace_ptr != nullptr);
     // SM90 arch dispatch fields
     params.arch = dprops->major;
     params.num_sm = dprops->multiProcessorCount;

@@ -172,10 +172,16 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
     const index_t row_offset_p = ((bidb * params.h + bidh) * params.seqlen_q_rounded
         + m_block * kBlockM) * params.seqlen_k_rounded + (n_block_max - 1) * kBlockN;
 
-    const index_t row_offset_mask = ((bidb * params.mask_head_mod_size
-        + (bidh % params.mask_head_mod_size)) * params.mask_seq_q_mod_size
-        + (m_block * kBlockM % params.mask_seq_q_mod_size)) * params.mask_row_stride
-        + (n_block_max - 1) * kBlockN;
+    const index_t row_offset_mask = [&]() -> index_t {
+        if constexpr (Is_attn_mask) {
+            return ((bidb * params.mask_head_mod_size
+                + (bidh % params.mask_head_mod_size)) * params.mask_seq_q_mod_size
+                + (m_block * kBlockM % params.mask_seq_q_mod_size)) * params.mask_row_stride
+                + (n_block_max - 1) * kBlockN;
+        } else {
+            return index_t(0);
+        }
+    }();
 
     Tensor gQ = make_tensor(make_gmem_ptr(reinterpret_cast<Element *>(params.q_ptr) + row_offset_q),
                             Shape<Int<kBlockM>, Int<kHeadDim>>{},
@@ -190,7 +196,10 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
                             Shape<Int<kBlockM>, Int<kBlockN>>{},
                             make_stride(params.seqlen_k_rounded, _1{}));
 
-    Tensor gMask = make_tensor(make_gmem_ptr(reinterpret_cast<Element *>(params.attn_mask_ptr) + row_offset_mask),
+    Element *mask_ptr = Is_attn_mask
+        ? reinterpret_cast<Element *>(params.attn_mask_ptr) + row_offset_mask
+        : nullptr;
+    Tensor gMask = make_tensor(make_gmem_ptr(mask_ptr),
                                Shape<Int<kBlockM>, Int<kBlockN>>{},
                                make_stride(params.mask_row_stride, _1{}));
 

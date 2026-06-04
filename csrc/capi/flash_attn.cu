@@ -283,6 +283,21 @@ void set_params_dgrad(Flash_bwd_params &params,
     params.num_splits = num_splits;
 }
 
+thread_local bool flash_fwd_force_hdim256_64x64 = false;
+
+struct ScopedFlashFwdForceHdim25664x64 {
+    explicit ScopedFlashFwdForceHdim25664x64(bool enabled)
+        : prev(flash_fwd_force_hdim256_64x64) {
+        flash_fwd_force_hdim256_64x64 = enabled;
+    }
+
+    ~ScopedFlashFwdForceHdim25664x64() {
+        flash_fwd_force_hdim256_64x64 = prev;
+    }
+
+    bool prev;
+};
+
 void run_mha_fwd(Flash_fwd_params &params, cudaStream_t stream) {
     FP16_SWITCH(!params.is_bf16, [&] {
         FWD_HEADDIM_SWITCH(params.d, [&] {
@@ -890,6 +905,7 @@ bool fa2_fwd_with_compact_bias(const void* q_ptr, const void* k_ptr, const void*
     params.o_head_stride = o_head_stride;
     params.attn_bias_ptr = attn_bias_ptr;
     params.bias_seq_offsets = bias_seq_offsets;
+    ScopedFlashFwdForceHdim25664x64 force_hdim256_64x64(d == 256);
     run_mha_fwd(params, stream);
     if (fa2_lse_buf != nullptr) {
         cudaMemcpy2DAsync(softmax_lse_ptr, seqlen_q * sizeof(float),
