@@ -2,6 +2,8 @@
 
 从 PaddleBox 的 Flash Attention 内核代码衍生而来，增加了 SM90 Hopper (H100) WGMMA/TMA 内核和 SM100 (B200) 兼容性修复。
 
+torch_boxps（gr-engine）也使用本分支。谁在用哪些代码、bias 在内核里的位置、只编译用到的部分和改内核后的交付流程见 [AGENTS.md](AGENTS.md)。
+
 ## 编译
 
 ### 前置条件
@@ -83,4 +85,4 @@ SM100 不走 SM90 WGMMA 内核路径（`CUTE_ARCH_MMA_SM90A_ENABLED` 仅在 sm_9
 ## 分支说明
 
 - `main` — 上游 Flash Attention
-- `box_gr` — PaddleBox 定制分支（PaddleBox 的 flashattn.cmake 指向此分支）
+- `box_gr` — PaddleBox / torch_boxps 定制分支（PaddleBox 的 `flashattn.cmake` 和 gr-engine 的 `install_flashattn.sh` 都固定此分支的提交）
